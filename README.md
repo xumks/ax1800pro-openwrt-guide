@@ -470,6 +470,69 @@ for r in $KEEP; do ip route add $r dev vpn-anyconnect 2>/dev/null; done
 
 > 剪枝阈值用「前缀 < `/16`」，比它更精确的路由（Telegram `149.154.160.0/20`、Facebook `157.240.0.0/17` 等）全部保留，代理覆盖面基本不变。
 
+## 14. 同款第二台（128G 版）新机安装清单
+
+`AX1800 Pro` 有 64G / 128G 两种 eMMC 容量，**同主板同 U-Boot**（`ipq60xx` / `jdcloud_re-ss-01`），因此：
+
+| 文件 | 能否跨容量复用 | 说明 |
+|---|---|---|
+| U-Boot（`uboot-ipq60xx-jdcloud_re-ss-01.bin`） | ✅ 可以 | 与容量无关 |
+| 系统镜像（`immortalwrt-ss-01-sysupgrade.bin`） | ✅ 可以 | 镜像大小远小于 rootfs 分区 |
+| **GPT 分区表** | ❌ **必须重新生成** | 备份 GPT 头位置 = `总扇区数-1`，容量不同会不一致 |
+| 分区备份 / ART | ❌ **绝对不可复用** | 每台机的 ART 含独立 MAC 与射频校准 |
+
+### 14.1 分阶段步骤
+
+**阶段 0 · 确认机型**
+
+```sh
+cat /proc/device-tree/model          # 期望 ipq6018-jdcloud_re-ss-01
+cat /sys/block/mmcblk0/size          # 关键：记录总扇区数（64G 版为 119783424）
+```
+
+**阶段 1 · 开 telnet**：与第 1 章完全一致（走 `set_port_forward` 注入）。
+
+**阶段 2 · 全盘备份（本机自己的，不复用旧机）**
+
+```sh
+mkdir -p /tmp/bak && cd /tmp/bak
+for i in $(seq 1 27); do dd if=/dev/mmcblk0p$i of=p$i.bin bs=1M 2>/dev/null; done
+dd if=/dev/mmcblk0 of=gpt_primary.bin bs=512 count=34
+dd if=/dev/mmcblk0 of=gpt_backup.bin bs=512 skip=$(( $(cat /sys/block/mmcblk0/size) - 33 ))
+md5sum *.bin > md5sums.txt
+```
+
+**阶段 3 · 按本机扇区数生成 GPT（在电脑上）**
+
+```powershell
+python tools\mk_gpt.py --disk <阶段0读到的扇区数> `
+  --src fw\gpt-ss-01-rootfs2048M-hlos12M.bin --out-dir fw
+# 产出 gpt-<disk>-primary.bin（17408B）与 gpt-<disk>-backup.bin（16896B）
+```
+
+> 校验方法：用 `--disk 119783424` 跑一遍，产物应与现成 `gpt-final-primary.bin` / `gpt-final-backup.bin` **SHA256 完全相同**（已实测一致）。
+
+**阶段 4 · 刷 U-Boot**：与第 3 章一致，写 `p13`/`p14` 各 640KB，并把 `p2`/`p3`（BOOTCONFIG）清零。
+
+**阶段 5 · U-Boot Web 刷分区表与固件**：`192.168.3.3` → `/upload` 传 GPT（字段 `ptable`）→ `/result`；再传 sysupgrade 镜像（字段 `firmware`）。两段式 API 见第 4 章。
+
+**阶段 6 · 进系统后的收尾**（按第 5~13 章顺序）
+
+1. 建 rootfs 尾部 ext4 overlay（偏移必须按 64K 对齐算，见第 5 章）
+2. `apk update && apk add luci luci-i18n-base-zh-cn`
+3. 挂载 `rootfs_data` / `storage`（新机 storage 容量约为 64G 版的两倍）
+4. 配 WiFi、改 root 密码、改 LAN 网段
+5. 部署 `/usr/bin/wanled` + `/etc/init.d/wanled` + `90-wanled` 钩子（第 10 章）
+6. 上行优先级 metric（第 11.1 章）
+7. Samba4 共享 + 注释 `invalid users = root`（第 8 章）
+8. VPN 路由剪枝钩子（第 13 章）
+
+### 14.2 新机绝对不要做的事
+
+- ❌ 不要刷旧机的 `p15`(ART)、`p23`(ETHPHYFW)、`p6/p7`(DEVCFG)、`p2/p3`(BOOTCONFIG)
+- ❌ 不要用 64G 的 GPT（备份头会落在错误扇区，可能提示 GPT 损坏）
+- ❌ 不要在未备份 ART 的情况下先刷 U-Boot
+
 ## 附：本次实测难点索引
 
 1. U-Boot Web 是两段式：`/upload`（暂存）→ `/result`（写盘），只上传不会生效。
