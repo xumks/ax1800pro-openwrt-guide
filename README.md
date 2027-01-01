@@ -275,7 +275,7 @@ logread | grep -iE 'overlay|rootfs'   # switching to ext4 overlay
 | 外网通 | 绿常亮 | `curl -m5 -w '%{http_code}' https://www.gstatic.com/generate_204` 等于 `204` |
 | 仅国内通 | 蓝常亮 | 上述失败，但 `curl -m4 http://connect.rom.miui.com/generate_204` 成功 |
 | 完全不通 | 红常亮 | 两个探测都失败 |
-| 重连中 | 红慢闪（900ms/900ms） | WAN 口没有 IPv4 地址 |
+| 重连中 | 红慢闪（900ms/900ms） | **没有任何默认路由**（`ip route | grep '^default'` 为空） |
 
 ### 10.1 守护脚本 `/usr/bin/wanled`
 
@@ -303,7 +303,7 @@ apply() {
     echo "$1" > "$STATE_FILE"
 }
 
-wan_has_ip() { ip -4 addr show wan 2>/dev/null | grep -q 'inet '; }
+wan_has_ip() { ip route 2>/dev/null | grep -q '^default'; }
 dom_ok() { curl -s -m 4 -o /dev/null "$DOM_URL" >/dev/null 2>&1; }
 for_ok() { [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$FOR_URL" 2>/dev/null)" = "204" ]; }
 
@@ -345,6 +345,36 @@ cat /tmp/wanled.state      # green / blue / red / blink
 
 > 若要做分流（OpenClash 等），把 `FOR_URL` 换成 `https://www.google.com/generate_204` 更能反映"代理是否真正生效"。
 
+## 11. USB 4G 随身 WiFi 做上行
+
+USB 口插 4G 随身 WiFi（ZTE CDC Ethernet 类），内核自带 `cdc_ether` 驱动，免配置即可用：
+
+```sh
+dmesg | grep -i cdc_ether      # cdc_ether 1-1:1.0 eth1: register 'cdc_ether' ... ZTE CDC Ethernet Device
+ls /sys/class/net              # 多出 eth1
+ip -4 addr show eth1           # 例：192.168.0.170/24
+ip route | grep default        # default via 192.168.0.1 dev eth1 metric 10
+```
+
+- 该网卡由 netifd 自动做 DHCP 客户端并生成默认路由（metric 10，优先于 `wan`）
+- 想固定成正式 WAN：在 LuCI「网络 → 接口」把 `eth1` 加入 wan 的 device，或新建接口并调整 metric
+- ⚠️ 状态灯按"**默认路由是否存在**"判断通断，换成 4G 上行后依然正确；不要用 `wan` 接口名判断
+
+## 12. 已装软件包升级（不动内核）
+
+系统升级与软件包升级是两件事：`sysupgrade` 换内核+rootfs（风险高）；日常只需升级软件包。
+
+```sh
+sysupgrade -b /root/bak/cfg-before-upgrade.tar.gz   # 先备份配置（本次约 27MB）
+apk update
+apk upgrade --available                            # 实测升级 72 个包，RC=0
+apk list --installed | wc -l                       # 274 -> 277
+```
+
+- `kmod-*` 与内核强绑定，snapshot 源里较新的 kmod 会因内核版本不匹配被跳过，属正常
+- 升级会重启 `wpad`(hostapd)，WiFi 短暂中断；`samba4`/`uhttpd` 也会按需重启
+- 升级前建议备份 `/usr/bin/wanled`、`/etc/init.d/wanled`、`/etc/samba/smb.conf.template` 与 apk 仓库列表
+
 ## 附：本次实测难点索引
 
 1. U-Boot Web 是两段式：`/upload`（暂存）→ `/result`（写盘），只上传不会生效。
@@ -354,3 +384,6 @@ cat /tmp/wanled.state      # green / blue / red / blink
 5. snapshot 无 LuCI → `apk add luci`。
 6. 改 LAN 网段后电脑必须重新 DHCP，否则表现为"后台打不开"。
 7. WAN 插上游 WAN 口 → 永远拿不到 DHCP（表现为 carrier up、无 offer、网关 ARP 无响应）。
+8. 状态灯不能用 `wan` 接口名判断通断——换 4G（`eth1`）或其他上行后会误报"重连中"，应判断默认路由。
+9. 官方 apk 源 `downloads.immortalwrt.org` 传大包会僵死（`samba4-libs` 8.5MB 反复卡住），换 ZJU 镜像后正常。
+10. Samba4 模板默认 `invalid users = root`，会让唯一的 root 账号被拒绝，需注释掉。
