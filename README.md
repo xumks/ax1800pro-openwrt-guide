@@ -266,6 +266,85 @@ logread | grep -iE 'overlay|rootfs'   # switching to ext4 overlay
 
 ---
 
+## 10. 状态指示灯（三色灯语义）
+
+本机硬件是 3 颗**独立** GPIO 灯：`/sys/class/leds/{red,green,blue}:status`，`max_brightness=1`（只能亮/灭，不能 RGB 混色），闪烁靠 `timer` trigger 的 `delay_on/delay_off`。`mmc0::` 是 eMMC 活动灯，不要占用。
+
+| 状态 | 表现 | 判定条件 |
+|---|---|---|
+| 外网通 | 绿常亮 | `curl -m5 -w '%{http_code}' https://www.gstatic.com/generate_204` 等于 `204` |
+| 仅国内通 | 蓝常亮 | 上述失败，但 `curl -m4 http://connect.rom.miui.com/generate_204` 成功 |
+| 完全不通 | 红常亮 | 两个探测都失败 |
+| 重连中 | 红慢闪（900ms/900ms） | WAN 口没有 IPv4 地址 |
+
+### 10.1 守护脚本 `/usr/bin/wanled`
+
+```sh
+#!/bin/sh
+R=/sys/class/leds/red:status
+G=/sys/class/leds/green:status
+B=/sys/class/leds/blue:status
+DOM_URL="http://connect.rom.miui.com/generate_204"
+FOR_URL="https://www.gstatic.com/generate_204"
+STATE_FILE=/tmp/wanled.state
+
+led_off()   { echo none  > "$1/trigger" 2>/dev/null; echo 0 > "$1/brightness"; }
+led_on()    { echo none  > "$1/trigger" 2>/dev/null; echo 1 > "$1/brightness"; }
+led_blink() { echo timer > "$1/trigger" 2>/dev/null; echo 900 > "$1/delay_on"; echo 900 > "$1/delay_off"; }
+
+apply() {
+    led_off "$R"; led_off "$G"; led_off "$B"
+    case "$1" in
+        green) led_on "$G" ;;
+        blue)  led_on "$B" ;;
+        red)   led_on "$R" ;;
+        blink) led_blink "$R" ;;
+    esac
+    echo "$1" > "$STATE_FILE"
+}
+
+wan_has_ip() { ip -4 addr show wan 2>/dev/null | grep -q 'inet '; }
+dom_ok() { curl -s -m 4 -o /dev/null "$DOM_URL" >/dev/null 2>&1; }
+for_ok() { [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$FOR_URL" 2>/dev/null)" = "204" ]; }
+
+while :; do
+    if ! wan_has_ip; then
+        apply blink; sleep 5; continue
+    fi
+    if for_ok; then
+        apply green; sleep 10
+    elif dom_ok; then
+        apply blue; sleep 10
+    else
+        apply red; sleep 6
+    fi
+done
+```
+
+### 10.2 服务 `/etc/init.d/wanled`
+
+```sh
+#!/bin/sh /etc/rc.common
+START=95
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance wanled
+    procd_set_param command /usr/bin/wanled
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdin "/dev/null"
+    procd_close_instance
+}
+```
+
+```sh
+chmod +x /usr/bin/wanled /etc/init.d/wanled
+/etc/init.d/wanled enable && /etc/init.d/wanled start
+cat /tmp/wanled.state      # green / blue / red / blink
+```
+
+> 若要做分流（OpenClash 等），把 `FOR_URL` 换成 `https://www.google.com/generate_204` 更能反映"代理是否真正生效"。
+
 ## 附：本次实测难点索引
 
 1. U-Boot Web 是两段式：`/upload`（暂存）→ `/result`（写盘），只上传不会生效。
