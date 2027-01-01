@@ -1,0 +1,277 @@
+# 京东云亚瑟 AX1800 Pro（RE-SS-01）刷入 OpenWrt 完整步骤
+
+> 实测设备：JDCloud 亚瑟 AX1800 Pro（`RE-SS-01`，IPQ6000 + 512MB RAM + 64G eMMC）
+> 实测原厂版本：`4.5.1.r4533`　最终系统：`ImmortalWrt SNAPSHOT r43295-2fe3065ade`
+> 全程免拆机（无需 TTL / 9008），仅需一次"断电 + 按住 reset 上电"的物理动作。
+
+---
+
+## 0. 准备清单
+
+| 文件 | 来源 | 校验值 |
+|---|---|---|
+| `uboot-ipq60xx-jdcloud_re-ss-01-260907_172823_3e89586.bin`（640KB） | `https://godsun.pro/jdc9008/` | MD5 `8dc7c888f85c0c1f8a5abd5f037a517b` |
+| 扩容 GPT（自制，见 §4） | 由原机 GPT 生成 | 主表+备份表 CRC 自校验 |
+| `immortalwrt-qualcommax-ipq60xx-jdcloud_re-ss-01-squashfs-sysupgrade.bin` | `https://mirror.zju.edu.cn/immortalwrt/snapshots/targets/qualcommax/ipq60xx/` | SHA256 `9039a3d9f8988a73dc0061e8e417298e9aa56ca8df17ef266f1786131026f114` |
+
+> ⚠️ GitHub Release 资产在国内基本不可达，固件请用 `downloads.immortalwrt.org` 或 ZJU 镜像。
+
+**网络准备**：电脑用网线接路由器 LAN 口；路由器**暂不插 WAN**（避免原厂自动升级）。
+**默认地址**：原厂后台 `http://192.168.68.1/PC/main.html`，管理密码即 WiFi 密码。
+
+---
+
+## 1. 开启 root（telnet）
+
+原厂固件 `set_port_forward` 存在命令注入，可在登录后台后调用：
+
+```powershell
+# 1) 取 session
+POST http://192.168.68.1/jdcapi
+{"jsonrpc":"2.0","id":1,"method":"call",
+ "params":["00000000000000000000000000000000","session","login",
+           {"username":"root","password":"<管理密码>","timeout":0}]}
+# 返回 result[1].ubus_rpc_session
+
+# 2) 注入执行（依次执行两条命令）
+POST http://192.168.68.1/jdcapi
+{"jsonrpc":"2.0","id":1,"method":"call",
+ "params":["<session>","jdcapi.static","set_port_forward",
+           {"on-off":1,"name":"t1","proto":"TCP",
+            "src-dport":"1234;`factory_hm info telnet 1`",
+            "ipaddr":"192.168.1.100","dest-port":"80","edit":1}]}
+# 再把 src-dport 换成  "1234;`telnetd`"
+```
+
+成功后：`telnet 192.168.68.1` → 用户 `root`，密码 = 后台管理密码。
+
+> 也可在 Chrome 后台按 F12 用 `gwrt.uk` 的 telnet.mini.js 书签脚本完成同样操作。
+
+---
+
+## 2. 全量备份（必须做）
+
+```sh
+D=/mnt/mmcblk0p27/emmc_backup          # 64G 大分区，先确认 df -h 里可用
+mkdir -p $D && cd $D
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26; do
+  dd if=/dev/mmcblk0p$i of=p$i.bin bs=1M 2>/dev/null
+done
+dd if=/dev/mmcblk0 of=gpt_primary.bin bs=512 count=34
+SEC=$(blockdev --getsz /dev/mmcblk0)
+dd if=/dev/mmcblk0 of=gpt_backup.bin bs=512 skip=$((SEC-33)) count=33
+md5sum p*.bin gpt_primary.bin gpt_backup.bin > md5sums.txt
+sync
+```
+
+**把文件取回电脑**（原厂 web 无 httpd、无 scp，用 bind mount 复用 80 端口的 web 服务）：
+
+```sh
+mount --bind /mnt/mmcblk0p27/emmc_backup /www/webdav
+```
+
+然后在电脑上 `http://192.168.68.1/webdav/p15.bin` 逐个下载，本地 `Get-FileHash -Algorithm MD5` 与 `md5sums.txt` 全量比对（本机 28 个文件全部一致）。
+`p15`（ART/MAC/校准）是救砖关键，务必单独保存。
+
+---
+
+## 3. 刷入 U-Boot（不可逆，先回读校验）
+
+```sh
+cd /tmp
+# 让路由器自己从网上取（WAN 通则可用），或 nc 从电脑推
+curl -k -L -o uboot.bin https://godsun.pro/jdc9008/uboot-ipq60xx-jdcloud_re-ss-01-260907_172823_3e89586.bin
+md5sum uboot.bin     # 必须 = 8dc7c888f85c0c1f8a5abd5f037a517b
+
+dd if=uboot.bin of=/dev/mmcblk0p13
+sync
+dd if=uboot.bin of=/dev/mmcblk0p14        # A/B 双槽
+sync
+dd if=/dev/zero of=/dev/mmcblk0p2 bs=256K count=1   # 清 A 启动配置
+dd if=/dev/zero of=/dev/mmcblk0p3 bs=256K count=1   # 清 B 启动配置
+sync
+```
+
+回读校验（必须都等于源文件 MD5）：
+
+```sh
+dd if=/dev/mmcblk0p13 bs=128K count=5 2>/dev/null | md5sum
+dd if=/dev/mmcblk0p14 bs=128K count=5 2>/dev/null | md5sum
+```
+
+进 U-Boot：**拔电 → 按住 reset 不放 → 插电 → 灯闪 3 次后常亮 → 松开 reset**。
+电脑会自动从 U-Boot 拿到 `192.168.3.x`，浏览器打开 **http://192.168.3.3**。
+
+---
+
+## 4. 扩容 GPT（2G rootfs + 12M 双 HLOS + 55G 存储）
+
+原厂 GPT 只有 60M rootfs、6M HLOS，且插件/log/swap 分区对 OpenWrt 无用。本机实测可用布局：
+
+| 分区 | 名称 | 大小 | 说明 |
+|---|---|---|---|
+| p1–p15 | 保持原样 | — | SBL1/CDT/APPSBL/ART 一律不动 |
+| p16 / p17 | `0:HLOS` / `0:HLOS_1` | 12M / 12M | 双槽对称，避免 B 槽溢出 |
+| p18 / p20 | `rootfs` / `rootfs_1` | 2048M / 60M | 主 rootfs 2G |
+| p19 / p21 | `0:WIFIFW` | 4M | 不动 |
+| p22 | `legacy_data` | 20M | 原 rootfs_data 改名，避免重名 |
+| p23 | `0:ETHPHYFW` | 512K | **位置不可移动**（网口固件） |
+| p24 | `rootfs_data` | 4096M | 数据分区 |
+| p25 | `storage` | 剩余 ≈49.9G | 用户存储 |
+
+生成方法（基于原机 `gpt_primary.bin`）：解析 GPT 头（`EFI PART`，entry array 在 LBA2），重写 p16–p27 的 `first/last LBA` 与名称，`zlib.crc32` 重算分区表 CRC 与头部 CRC，并同步生成尾部备份表（33 扇区，位于 `(扇区数-33)*512`）。
+关键约束：`LastUsable = 总扇区数-34`、`AltLBA = 总扇区数-1`、各分区首尾必须严格连续。
+
+### 通过 U-Boot Web 写 GPT + 固件（脚本化）
+
+```powershell
+# 1) 上传 GPT（字段名 ptable）
+curl.exe -s -F "ptable=@gpt-final-primary.bin" http://192.168.3.3/upload
+#   → {"status":"success","info":{"upload_id":"67634689","md5":"...","size":"17408","type":"GPT (Single Image for eMMC device)"}}
+# 2) 真正写盘
+curl.exe -s -F "auto_reboot=false" -F "upload_id=67634689" http://192.168.3.3/result
+
+# 3) 上传固件（字段名 firmware），并自动重启
+curl.exe -s -F "firmware=@immortalwrt-ss-01-sysupgrade.bin" http://192.168.3.3/upload
+curl.exe -s -F "auto_reboot=true" -F "upload_id=<新id>" http://192.168.3.3/result
+```
+
+校验：`GET /sysinfo` 查看分区表（应见 `HLOS 12M / rootfs 2048M / storage 55420M`）；上传与写盘返回的 `md5` 必须与本地一致。
+
+> 写入 GPT 后**不要**直接重启原厂系统，紧接着刷固件即可。
+
+---
+
+## 5. 首次启动与 overlay 关键修复
+
+U-Boot 刷完自动重启，系统默认 LAN `192.168.1.1`，SSH `root`（无密码）。
+
+```sh
+/etc/openwrt_release        # ImmortalWrt SNAPSHOT r43295 / qualcommax-ipq60xx
+df -h                       # 若 /overlay 显示 tmpfs → 说明 overlay 没建起来
+```
+
+**坑**：该 snapshot 内核只有 `squashfs/ext4`，**没有 f2fs**；而 fstools 只会执行 `mkfs.f2fs -l rootfs_data`，失败后回落内存 overlay（重启即丢配置）。
+
+正确解法：在 rootfs 分区尾部按 fstools 的偏移建 **ext4**（fstools 按魔数识别）：
+
+```sh
+# 从 dmesg 看 fstools 实际使用的 loop 大小反推偏移：
+#   loop0: capacity 4194304 → 4175232  (差 19072 扇区 = 9764864 字节 = 64K 对齐)
+# 即 offset = round_up(squashfs bytes_used(9748100), 65536) = 9764864
+losetup -o 9764864 -f /dev/mmcblk0p18       # 该 loop 的容量必须是 4175232 扇区
+mkfs.ext4 -q -F -L rootfs_data /dev/loop0   # 1.9G
+losetup -d /dev/loop0
+reboot
+```
+
+重启后应见：
+
+```
+/dev/loop0     1.9G  ...  /overlay
+overlayfs:/overlay 1.9G ... /
+logread 里有: "mount_root: switching to ext4 overlay"
+```
+
+> ❌ 千万不要用 256K 对齐（9961472）去算——写到 offset 0 会覆盖 squashfs。
+> 万一覆盖：从 `sysupgrade.bin`（tar）里提取成员 `root`（squashfs，9750528 字节）后 `dd` 回 `/dev/mmcblk0p18` 即可无损恢复，无需重刷。
+
+---
+
+## 6. 系统配置
+
+```sh
+# 6.1 网页后台（snapshot 默认不含 LuCI，需联网安装）
+apk update
+apk add luci luci-i18n-base-zh-cn
+/etc/init.d/uhttpd enable && /etc/init.d/uhttpd restart
+
+# 6.2 挂载大分区
+mkfs.ext4 -q -F -L rootfs_data /dev/mmcblk0p24
+mkfs.ext4 -q -F -L storage     /dev/mmcblk0p25
+uci add fstab mount; uci set fstab.@mount[-1].target='/mnt/data'
+uci set fstab.@mount[-1].device='/dev/mmcblk0p24'; uci set fstab.@mount[-1].fstype='ext4'
+uci set fstab.@mount[-1].options='rw,noatime'; uci set fstab.@mount[-1].enabled='1'
+uci add fstab mount; uci set fstab.@mount[-1].target='/mnt/storage'
+uci set fstab.@mount[-1].device='/dev/mmcblk0p25'; uci set fstab.@mount[-1].fstype='ext4'
+uci set fstab.@mount[-1].options='rw,noatime'; uci set fstab.@mount[-1].enabled='1'
+uci commit fstab; mkdir -p /mnt/data /mnt/storage
+
+# 6.3 无线（WPA2）
+uci set wireless.default_radio0.ssid='AX1800Pro-5G'
+uci set wireless.default_radio0.encryption='psk2+ccmp'
+uci set wireless.default_radio0.key='<WiFi密码>'
+uci set wireless.default_radio1.ssid='AX1800Pro'
+uci set wireless.default_radio1.encryption='psk2+ccmp'
+uci set wireless.default_radio1.key='<WiFi密码>'
+uci commit wireless && wifi reload
+
+# 6.4 主机名/时区/密码
+uci set system.@system[0].hostname='AX1800Pro'
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci commit system
+passwd root
+
+# 6.5 改 LAN 网段（可选）
+uci set network.lan.ipaddr='192.168.100.1'; uci commit network
+/etc/init.d/network restart   # SSH 会断开，电脑需重新 DHCP
+```
+
+改完 LAN 网段后：电脑要重新拿地址（拔插网线 / 重连 WiFi），再用新地址访问；记住旧书签会失效。
+
+---
+
+## 7. WAN 与上游
+
+默认 `wan` = DHCP client。若上游是主路由，**必须插上游的 LAN 口**（插上游 WAN 口不会发 DHCP，本次就踩到：能 ARP 到上游机身 MAC 但拿不到地址、网关 ARP 全无响应）。
+其他情况：
+
+```sh
+# PPPoE
+uci set network.wan.proto='pppoe'
+uci set network.wan.username='<宽带账号>'
+uci set network.wan.password='<宽带密码>'
+uci commit network && ifup wan
+```
+
+---
+
+## 8. 验收清单
+
+```sh
+ip -4 addr show br-lan            # LAN 地址
+ip -4 addr show wan; ip route     # WAN 地址 + default route
+df -h                             # /overlay 为块设备；/mnt/storage 可用
+iwinfo | grep -E 'ESSID|Encryption'
+logread | grep -iE 'overlay|rootfs'   # switching to ext4 overlay
+/etc/init.d/uhttpd status         # running
+```
+
+重启一次后复查以上各项，确认全部持久化。
+
+---
+
+## 9. 回退 / 救砖
+
+| 场景 | 做法 |
+|---|---|
+| 只想换固件 | 进 U-Boot Web（拔电+按 reset 上电 → `192.168.3.3`）重刷 `firmware` |
+| 分区表损坏 | U-Boot Web 上传 `gpt-final-primary.bin`（`ptable` 字段）重写 |
+| 想回原厂 | 用备份的 `p1~p26` 按原偏移写回，或 9008 模式灌入备份 |
+| 连 U-Boot 都进不去 | 9008 EDL（拆机短接 + `JDC-9008 多机型工具`），写入 U-Boot 后再刷 |
+
+备份文件：`backup/p1.bin … p26.bin`、`gpt_primary.bin`、`gpt_backup.bin`、`md5sums.txt`
+刷机文件：`fw/uboot-ipq60xx-jdcloud_re-ss-01.bin`、`gpt-final-primary.bin`、`gpt-final-backup.bin`、`immortalwrt-ss-01-sysupgrade.bin`、`root.squashfs`
+
+---
+
+## 附：本次实测难点索引
+
+1. U-Boot Web 是两段式：`/upload`（暂存）→ `/result`（写盘），只上传不会生效。
+2. `dd` 清 `p2/p3` 必须在 U-Boot 已写入 p13/p14 之后做。
+3. fstools 尾部 overlay 偏移 = `round_up(bytes_used, 65536)`，不是 256K。
+4. snapshot 无 f2fs → overlay 必须 ext4。
+5. snapshot 无 LuCI → `apk add luci`。
+6. 改 LAN 网段后电脑必须重新 DHCP，否则表现为"后台打不开"。
+7. WAN 插上游 WAN 口 → 永远拿不到 DHCP（表现为 carrier up、无 offer、网关 ARP 无响应）。
