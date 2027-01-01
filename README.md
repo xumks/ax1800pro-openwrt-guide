@@ -343,6 +343,31 @@ chmod +x /usr/bin/wanled /etc/init.d/wanled
 cat /tmp/wanled.state      # green / blue / red / blink
 ```
 
+### 10.3 切换网络后立即刷新灯色
+
+守护脚本统一 5s 轮询，另外用 hotplug 在**接口 up/down 的瞬间**强制重判，避免"切换了但灯还是旧颜色"：
+
+```sh
+cat > /etc/hotplug.d/iface/90-wanled <<'EOF'
+#!/bin/sh
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || exit 0
+case "$INTERFACE" in
+	wan|wan6|modem|anyconnect) /etc/init.d/wanled restart >/dev/null 2>&1 ;;
+esac
+exit 0
+EOF
+chmod +x /etc/hotplug.d/iface/90-wanled
+```
+
+四态实测（用不可达探针模拟）：
+
+| 场景 | `state` | 灯 |
+|---|---|---|
+| 外网通 | `green` | 绿亮，红/蓝灭 |
+| 仅国内通 | `blue` | 蓝亮 |
+| 完全不通 | `red` | 红亮 |
+| 无默认路由 | `blink` | 红 `trigger=timer` 慢闪 |
+
 > 若要做分流（OpenClash 等），把 `FOR_URL` 换成 `https://www.google.com/generate_204` 更能反映"代理是否真正生效"。
 
 ## 11. USB 4G 随身 WiFi 做上行
@@ -356,9 +381,35 @@ ip -4 addr show eth1           # 例：192.168.0.170/24
 ip route | grep default        # default via 192.168.0.1 dev eth1 metric 10
 ```
 
-- 该网卡由 netifd 自动做 DHCP 客户端并生成默认路由（metric 10，优先于 `wan`）
-- 想固定成正式 WAN：在 LuCI「网络 → 接口」把 `eth1` 加入 wan 的 device，或新建接口并调整 metric
+- 该网卡由 netifd 自动做 DHCP 客户端并生成默认路由
 - ⚠️ 状态灯按"**默认路由是否存在**"判断通断，换成 4G 上行后依然正确；不要用 `wan` 接口名判断
+
+### 11.1 上行优先级：有线优先、4G 兜底
+
+目标行为：**插网线就走有线 WAN；只有 4G 时走 4G；两者都在时也有线优先。**
+
+实现方式就是给两个上行接口配不同的 `metric`（数值小者优先），两个接口都放在 wan 防火墙区域：
+
+```sh
+uci set network.wan.metric='10'      # 有线 WAN，优先
+uci set network.modem.metric='20'    # USB 4G（device eth1），兜底
+uci commit network
+ifdown modem; ifup modem; ifup wan
+```
+
+```sh
+ip route | grep default
+# default via 192.168.10.1 dev wan  src 192.168.10.154 metric 10   <- 有线（主）
+# default via 192.168.0.1  dev eth1 src 192.168.0.170  metric 20   <- 4G（备）
+```
+
+实测切换（`ifdown wan` 模拟拔网线）：
+
+| 场景 | 结果 |
+|---|---|
+| 有线 + 4G | 默认路由走 `wan` metric 10，`eth1` metric 20 常驻待命 |
+| 拔掉有线 | 默认路由自动切到 `eth1` metric 20，**业务不中断**，灯保持绿 |
+| 插回有线 | 默认路由回到 `wan` metric 10 |
 
 ## 12. 已装软件包升级（不动内核）
 
