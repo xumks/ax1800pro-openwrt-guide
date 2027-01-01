@@ -426,6 +426,50 @@ apk list --installed | wc -l                       # 274 -> 277
 - 升级会重启 `wpad`(hostapd)，WiFi 短暂中断；`samba4`/`uhttpd` 也会按需重启
 - 升级前建议备份 `/usr/bin/wanled`、`/etc/init.d/wanled`、`/etc/samba/smb.conf.template` 与 apk 仓库列表
 
+## 13. VPN（openconnect/anyconnect）路由收窄
+
+**现象**：服务端会推送一批超宽网段（`8.0.0.0/8`、`20.0.0.0/11`、`20.192.0.0/10`、`162.0.0.0/8` 等），把 `github.com`(`20.247.x`)、大量 Azure/AWS 地址整段吞进 VPN，而该 VPN 到不了这些目标。
+
+典型症状：
+
+```sh
+curl -s -m 10 -o /dev/null -w '%{http_code}\n' https://github.com     # 000（走 VPN，失败）
+curl -s -m 10 --interface wan -o /dev/null -w '%{http_code}\n' https://github.com   # 200（走直连，正常）
+ip route get 20.247.166.64    # 20.247.166.64 dev vpn-anyconnect    <- 被劫持
+```
+
+**解法**：VPN up 后自动剪掉超宽前缀，只保留需要的网段。编辑 `/etc/hotplug.d/iface/99-anyconnect-extra`：
+
+```sh
+#!/bin/sh
+[ "$ACTION" = "ifup" ] && [ "$INTERFACE" = "anyconnect" ] || exit 0
+
+ip link set vpn-anyconnect mtu 1300
+
+# 需要保留（真正走代理的网段）
+KEEP="142.250.0.0/15 74.125.0.0/16 172.217.0.0/16 142.251.0.0/16 216.239.32.0/19 216.58.192.0/19"
+
+sleep 2
+for r in $(ip route | awk '/dev vpn-anyconnect/ {print $1}'); do
+	p=${r#*/}
+	case " $KEEP " in *" $r "*) continue ;; esac
+	[ "$p" -lt 16 ] && ip route del "$r" dev vpn-anyconnect 2>/dev/null
+done
+
+for r in $KEEP; do ip route add $r dev vpn-anyconnect 2>/dev/null; done
+```
+
+**实测效果**（VPN 重连后自动生效）：
+
+| 项 | 收窄前 | 收窄后 |
+|---|---|---|
+| VPN 路由条数 | 35 | **21** |
+| 最宽前缀 | `/8` | `/15`（UCI 明确指定） |
+| `github.com` | `000` | **`200`** |
+| `142.250.4.139`（Google） | 走 VPN | 仍走 VPN |
+
+> 剪枝阈值用「前缀 < `/16`」，比它更精确的路由（Telegram `149.154.160.0/20`、Facebook `157.240.0.0/17` 等）全部保留，代理覆盖面基本不变。
+
 ## 附：本次实测难点索引
 
 1. U-Boot Web 是两段式：`/upload`（暂存）→ `/result`（写盘），只上传不会生效。
@@ -438,3 +482,4 @@ apk list --installed | wc -l                       # 274 -> 277
 8. 状态灯不能用 `wan` 接口名判断通断——换 4G（`eth1`）或其他上行后会误报"重连中"，应判断默认路由。
 9. 官方 apk 源 `downloads.immortalwrt.org` 传大包会僵死（`samba4-libs` 8.5MB 反复卡住），换 ZJU 镜像后正常。
 10. Samba4 模板默认 `invalid users = root`，会让唯一的 root 账号被拒绝，需注释掉。
+11. VPN 服务端推送的超宽路由（`/8`~`/14`）会劫持 GitHub/Azure 等无关流量，需在 hotplug 里按前缀长度剪枝。
