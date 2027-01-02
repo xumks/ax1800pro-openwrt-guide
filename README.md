@@ -533,6 +533,171 @@ python tools\mk_gpt.py --disk <阶段0读到的扇区数> `
 - ❌ 不要用 64G 的 GPT（备份头会落在错误扇区，可能提示 GPT 损坏）
 - ❌ 不要在未备份 ART 的情况下先刷 U-Boot
 
+## 15. 128G（re-cs-02）机型实测：分区差异、extroot 扩容与 TTL 排障
+
+### 15.1 re-ss-01 与 re-cs-02 的差异（同容量也要看）
+
+两台 128G 机器（均为 `jdcloud,re-cs-02`，eMMC `SLD128 115GiB`）实测差异如下，说明**同型号不同批次也可能不一样，配置前必须现场确认**：
+
+| 项 | 第二台 | 第三台 |
+|---|---|---|
+| 射频数量 | 3 个（radio0/1 + PCIe radio2） | **2 个**（radio0=5G、radio1=2.4G） |
+| 5G 可用信道 | 仅 149–165（36–64 全禁） | **36–64 可用**（ch36/ch40 HE80 实测正常） |
+| LAN 口 | `lan1 lan2 lan3 lan4` | **`lan1 lan2 lan3`**（三口） |
+| p27 大小 | 119,214,046 K | 119,214,046 K（≈113.7G） |
+| 出厂 MAC | `dc:d8:7c:57:3c:7d` | **完全相同**（出厂重号，SSID 都是 `JDCwifi_3C7D`） |
+
+> MAC 重号意味着两台不能靠 MAC 区分；若都设成 `192.168.100.1` 并接入同一交换机，会地址冲突。区分只能靠物理位置或改其中一台网段。
+
+默认系统信息：
+
+```sh
+cat /etc/openwrt_release     # OpenWrt SNAPSHOT r39992-7ecfc32fa1
+uname -r                     # 6.18.71
+# 初始 root 无密码，dropbear 用 auth_none 才能登，password="" 会被拒
+```
+
+官方固件（re-cs-02 专用，与 ss-01 不可混用）：
+
+```
+openwrt-qualcommax-ipq60xx-jdcloud_re-cs-02-squashfs-sysupgrade.bin   (14,550.3 KB)
+SHA256 a1d670a03ad8842c4a5aa968481c71d7699bf5e9d2fefbb91c03d4d6112562de
+```
+
+### 15.2 extroot 扩容（推荐做法，一次成功）
+
+默认 overlay 只有 44.9M（loop 后备），装 `samba4-libs` 就会 `No space left on device`。把 p27 做成 extroot：
+
+```sh
+mkfs.ext4 -F -m 0 -L storage /dev/mmcblk0p27
+mkdir -p /mnt/tmp27
+mount /dev/mmcblk0p27 /mnt/tmp27
+mkdir -p /mnt/tmp27/upper /mnt/tmp27/work
+
+# 关键：内容必须落到 upper/ 子目录，不能放分区根
+printf './tmp\n./proc\n./sys\n./dev\n./mnt\n./overlay\n./rom\n./var/run\n./var/lock\n' > /tmp/ex.txt
+mkdir -p /tmp/cproot
+mount --bind / /tmp/cproot
+tar -C /tmp/cproot -cf - -X /tmp/ex.txt . | tar -C /mnt/tmp27/upper -xf -
+umount /tmp/cproot; rmdir /tmp/cproot
+mkdir -p /mnt/tmp27/upper/mnt/storage
+sync; umount /mnt/tmp27
+
+uci set fstab.storage='mount'
+uci set fstab.storage.device='/dev/mmcblk0p27'
+uci set fstab.storage.target='/overlay'
+uci set fstab.storage.fstype='ext4'
+uci set fstab.storage.options='rw,noatime'
+uci set fstab.storage.enabled='1'
+uci commit fstab
+reboot
+```
+
+重启后 `df -h /overlay` 应显示 ≈111.3G。
+
+**两个坑**：
+
+1. 这版 fstools 用 `upperdir=/overlay/upper` 模式，**内容放在 `/overlay` 根目录会被忽略**，重启后回落到 tmpfs，表现为 LAN 变回 `192.168.1.1`、密码丢失。发现这种情况把内容 `cp -a` 到 `upper/` 即可救回。
+2. block-mount 会自动生成一堆 `target=/mnt/mmcblk0pN`（`enabled=0`）条目，其中**还有一条 `target=/overlay`**，与自建项冲突，需先删掉：
+
+```sh
+uci show fstab | grep '@mount'        # 找出指向 /overlay 的索引
+uci delete fstab.@mount[9]
+uci delete fstab.@mount[0]
+uci commit fstab
+```
+
+顺序要**先删大索引再删小索引**，否则索引前移会删错。
+
+### 15.3 `apk add samba4-libs` 反复报 I/O error
+
+现象：
+
+```
+ERROR: samba4-libs-...: failed to extract ... : I/O error
+```
+
+不是空间不足（overlay 还有 111G），是**下载的包损坏**。清缓存重装即可：
+
+```sh
+rm -rf /var/cache/apk/samba4-libs*
+apk add samba4-libs
+```
+
+### 15.4 TTL 串口排障（本次实测，含判定方法）
+
+接线：`USB-SERIAL CH340` → `COM23`，115200 8N1，该机 UART 为 **1.8V 电平**。
+
+现象：**接收正常，发送完全无效**。接收方向能抓到 65,117 字节完整启动日志（PBL/SBL/U-Boot/内核/JDCOS 起 WiFi），但设备对任何输入零响应。
+
+排查顺序（可直接复用）：
+
+1. **确认接收**：断电重启，抓 U-Boot 阶段输出。有输出说明 RX 线与 GND 正确。
+2. **打断自动启动**：U-Boot 打印 `Hit any key to stop autoboot` 时持续回车。打不断说明发送不通。
+3. **确认设备真的重启了**：如果整个窗口一条日志都没有，是没断电，不是串口问题。
+4. **回环测试**（决定性）：拔掉接路由器的三根线，只在模块上把 `TX` 与 `RX` 短接，然后写入一串字符看能否自收：
+
+```powershell
+# .NET 版；Python 版用 pyserial 同理
+$sp = New-Object System.IO.Ports.SerialPort "COM23",115200,'None',8,'One'
+$sp.Open(); $sp.Write("HELLO-TEST`r`n")
+Start-Sleep -Seconds 1; $sp.ReadExisting(); $sp.Close()
+```
+
+```python
+import serial, time
+s = serial.Serial("COM23", 115200, timeout=0.1)
+s.write(b"HELLO-TEST\r\n"); s.flush(); time.sleep(1.2)
+print(s.read(4096)); s.close()
+```
+
+判定：
+
+| 回环结果 | 结论 |
+|---|---|
+| 能收到自己发的字符 | 模块正常，问题在「模块 TX → 设备 RX」这根线或焊点 |
+| 收不到（两种驱动都试过） | **模块 TX 通道损坏，换模块** |
+
+本次结论：`.NET SerialPort` 与 `pyserial` 各写入 21 字节均零回显，DTR/RTS 四种组合全试过，拔线后串口安静（`rx=0`，证明隔离正确）→ 判定 **CH340 模块 TX 通道损坏**，与接线和驱动无关。
+
+该机启动日志里的关键事实（用于判断能否刷）：
+
+```
+Secure Boot: Off          <- 无需签名固件
+Boot Interface: eMMC
+console=ttyMSM0,115200n8
+Description: JDBoxes jdc-ss01 4.5.3.r4546
+Copy ART caldata from /dev/mmcblk0p15
+Please press Enter to activate this console   <- 发送一通就能直接拿到 root shell
+```
+
+### 15.5 路由策略对齐（新机复刻用）
+
+```sh
+# 上行优先级：有线优先、4G 兜底
+uci set network.wan.metric='10'
+uci set network.modem='interface'
+uci set network.modem.device='eth1'
+uci set network.modem.proto='dhcp'
+uci set network.modem.metric='20'
+uci commit network
+
+# 防火墙 wan 区要同时容纳两种上行（有 VPN 再加 anyconnect）
+uci add_list firewall.@zone[1].network='modem'
+uci -q add_list firewall.@zone[1].network='anyconnect'
+uci commit firewall
+/etc/init.d/firewall reload
+```
+
+验证：
+
+```sh
+ip route | grep '^default'    # via 192.168.10.1 dev wan ... metric 10
+uci get firewall.@zone[1].network   # wan wan6 modem anyconnect
+```
+
+VPN 剪枝钩子内容见第 13 章，放在 `/etc/hotplug.d/iface/99-anyconnect-extra` 即可；没有 `anyconnect` 接口时脚本不动作，提前部署无副作用。
+
 ## 附：本次实测难点索引
 
 1. U-Boot Web 是两段式：`/upload`（暂存）→ `/result`（写盘），只上传不会生效。
@@ -546,3 +711,7 @@ python tools\mk_gpt.py --disk <阶段0读到的扇区数> `
 9. 官方 apk 源 `downloads.immortalwrt.org` 传大包会僵死（`samba4-libs` 8.5MB 反复卡住），换 ZJU 镜像后正常。
 10. Samba4 模板默认 `invalid users = root`，会让唯一的 root 账号被拒绝，需注释掉。
 11. VPN 服务端推送的超宽路由（`/8`~`/14`）会劫持 GitHub/Azure 等无关流量，需在 hotplug 里按前缀长度剪枝。
+12. extroot 的内容必须复制到 `/overlay/upper`（fstools 用 upperdir 模式），放分区根目录等于没做，重启即回落到 tmpfs。
+13. `apk add samba4-libs` 报 `I/O error` 是下载包损坏，`rm -rf /var/cache/apk/samba4-libs*` 后重装即可，与磁盘空间无关。
+14. 串口"能收不能发"不要急着换线：先做模块 TX↔RX 回环（拔掉设备侧三线），两套驱动都收不到即模块 TX 损坏。
+15. 同型号机器（`re-cs-02`）不同批次的射频数量、可用信道、LAN 口数都可能不同，甚至出厂 MAC 重号，配置前必须现场确认。
